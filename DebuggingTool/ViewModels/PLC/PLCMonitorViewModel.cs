@@ -3,16 +3,14 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reactive;
 using System.Threading.Tasks;
-using AvaloniaDialogs.Views;
+using Avalonia.Threading;
 using DebuggingTool.Database;
 using DebuggingTool.Database.Entity;
 using DebuggingTool.Model;
 using DebuggingTool.PLC;
 using DebuggingTool.Services;
-using DebuggingTool.Test;
 using ReactiveUI;
 using RxVoid = ReactiveUI.Primitives.RxVoid;
-using ReactiveUI.Primitives;
 using ReactiveUI.SourceGenerators;
 using S7.Net;
 
@@ -21,8 +19,8 @@ namespace DebuggingTool.ViewModels
     public partial class PLCMonitorViewModel : ReactiveObject
     {
         private readonly IVibrationService _vibrationService;
-        private S7Service1 s7Service;
-        private bool initialized;
+        private readonly S7Service s7Service = new();
+        private long loadVersion;
 
         public ReactiveCommand<RxVoid, RxVoid> LoadedCommand { get; set; }
         public ReactiveCommand<RxVoid, RxVoid> ExpandCommand { get; set; }
@@ -40,7 +38,7 @@ namespace DebuggingTool.ViewModels
         public partial PLCConfig SelectedConfig { get; set; }
 
         [Reactive]
-        public partial List<MonitorItem> MonitorItems { get; set; }
+        public partial List<MonitorItem> MonitorItems { get; set; } = [];
 
         [Reactive]
         public partial MonitorItem EditingMonitorItem { get; set; }
@@ -54,13 +52,23 @@ namespace DebuggingTool.ViewModels
         [Reactive]
         public partial bool Monitoring { get; set; }
 
-        public Array VarTypes { get; } = Enum.GetValues(typeof(VarType));
+        public VarType[] VarTypes { get; } =
+        [
+            VarType.Bit, VarType.Byte, VarType.Int, VarType.Word, VarType.DInt, VarType.DWord,
+            VarType.Real, VarType.LReal, VarType.String, VarType.S7String, VarType.Timer, VarType.Counter
+        ];
+
+        [Reactive]
+        public partial bool PointsReady { get; set; }
+
+        [Reactive]
+        public partial bool Connected { get; set; }
 
         [Reactive]
         public partial bool SendLog { get; set; }
 
         [Reactive]
-        public partial string WriteValue { get; set; }
+        public partial string WriteValue { get; set; } = string.Empty;
 
         public PLCMonitorViewModel(IVibrationService vibrationService)
         {
@@ -77,59 +85,35 @@ namespace DebuggingTool.ViewModels
                     }
                 });
 
-            System.ObservableExtensions.Subscribe(
-                this.WhenAnyValue(x => x.Monitoring),
-                async item =>
+            s7Service.LogReceived += msg => Dispatcher.UIThread.Post(() => OnLogRecived(msg));
+            s7Service.ConnectionStatusChanged += _ => Dispatcher.UIThread.Post(UpdateConnectionState);
+
+            this.WhenAnyValue(x => x.Monitoring).Subscribe(async enabled =>
+            {
+                Connected = false;
+                try
                 {
-                    _vibrationService?.Vibrate();
-                    if (item)
+                    if (enabled && PointsReady && SelectedConfig != null)
                     {
-                        if (s7Service != null && SelectedConfig != null)
-                        {
-                            await s7Service.Start(SelectedConfig);
-                        }
-                        MessageBus.Current.SendMessage(new SnackBarMessage("PLC监控已启动", 1));
+                        await s7Service.StartAsync(SelectedConfig, MonitorItems);
                     }
                     else
                     {
-                        s7Service?.Stop();
-                        MessageBus.Current.SendMessage(new SnackBarMessage("PLC监控已停止", 1));
+                        await s7Service.StopAsync();
                     }
-                });
-
-            var monitorItems = System.Reactive.Linq.Observable.SelectMany(
-                System.Reactive.Linq.Observable.Where(
-                    this.WhenAnyValue(x => x.SelectedConfig),
-                    config => config != null
-                ),
-                config =>
-                    DB.Client.Table<MonitorItem>()
-                        .Where(m => m.PLCConfigId == config.Id)
-                        .ToListAsync()
-            );
-            var monitorItemsOnMainThread =
-                ReactiveUI.Primitives.LinqExtensions.ObserveOn(
-                    monitorItems,
-                    RxSchedulers.MainThreadScheduler
-                );
-            System.ObservableExtensions.Subscribe(monitorItemsOnMainThread, items =>
+                }
+                catch (Exception ex)
                 {
                     Monitoring = false;
-                    MonitorItems = items;
-                });
+                    MessageBus.Current.SendMessage(new SnackBarMessage($"PLC 监控失败：{ex.Message}", 3));
+                }
+            });
 
-            System.ObservableExtensions.Subscribe(
-                System.Reactive.Linq.Observable.Where(
-                    this.WhenAnyValue(x => x.MonitorItems),
-                    items => items != null
-                ),
-                items =>
-                {
-                    if (s7Service != null)
-                    {
-                        s7Service.MonitorItems = items;
-                    }
-                });
+            this.WhenAnyValue(x => x.SelectedConfig).Subscribe(async config =>
+            {
+                EditingMonitorItem = new MonitorItem { DB = config?.DBNumber ?? 1, PLCConfigId = config?.Id ?? default };
+                await LoadMonitorItems();
+            });
             #endregion
 
             #region 初始化命令
@@ -148,7 +132,7 @@ namespace DebuggingTool.ViewModels
                     Id = SelectedMonitorItem.Id,
                     PLCConfigId = SelectedMonitorItem.PLCConfigId,
                     Name = SelectedMonitorItem.Name,
-                    DataType = DataType.DataBlock,
+                    DataType = SelectedMonitorItem.DataType,
                     VarType = SelectedMonitorItem.VarType,
                     DB = SelectedMonitorItem.DB,
                     StartByteAdr = SelectedMonitorItem.StartByteAdr,
@@ -206,6 +190,8 @@ namespace DebuggingTool.ViewModels
                         );
                         return Task.CompletedTask;
                     }
+                    if (EditingMonitorItem.PLCConfigId != SelectedConfig.Id || existingItem.PLCConfigId != SelectedConfig.Id)
+                        throw new InvalidOperationException("点位与当前配置不匹配");
                     NormalizeEditingMonitorItem();
                     await DB.Client.UpdateAsync(EditingMonitorItem);
                     await LoadMonitorItems();
@@ -242,109 +228,39 @@ namespace DebuggingTool.ViewModels
                 return Task.CompletedTask;
             });
 
+            var canWrite = this.WhenAnyValue(x => x.Connected, x => x.SelectedMonitorItem,
+                (connected, point) => connected && point != null && point.ConfigurationError == null);
+            var canWriteBit = this.WhenAnyValue(x => x.Connected, x => x.SelectedMonitorItem,
+                (connected, point) => connected && point != null && point.VarType == VarType.Bit && point.ConfigurationError == null);
             WriteCommand = ReactiveCommand.CreateFromTask<RxVoid, Task>(async _ =>
             {
-                try
-                {
-                    _vibrationService?.Vibrate();
-
-                    if (SelectedMonitorItem == null)
-                    {
-                        MessageBus.Current.SendMessage(
-                            new SnackBarMessage($"请先选择要写入的监控项", 3)
-                        );
-                        return Task.CompletedTask;
-                    }
-
-                    if (string.IsNullOrEmpty(WriteValue))
-                    {
-                        MessageBus.Current.SendMessage(new SnackBarMessage($"请输入要写入的值", 3));
-                        return Task.CompletedTask;
-                    }
-
-                    if (
-                        s7Service?.Client == null
-                        || !s7Service.Client.IsConnected
-                    )
-                    {
-                        MessageBus.Current.SendMessage(
-                            new SnackBarMessage($"PLC未连接，无法写入", 3)
-                        );
-                        return Task.CompletedTask;
-                    }
-
-                    // 使用扩展方法执行PLC写入
-                    await s7Service.Client.WriteValue(SelectedMonitorItem, WriteValue);
-
-                    MessageBus.Current.SendMessage(
-                        new SnackBarMessage($"成功写入值: {WriteValue}", 1)
-                    );
-                    //WriteValue = string.Empty; // 清空写入值
-                }
-                catch (Exception ex)
-                {
-                    MessageBus.Current.SendMessage(
-                        new SnackBarMessage($"PLC写入出错：{ex.Message}", 3)
-                    );
-                }
+                await WriteSelectedAsync(WriteValue ?? string.Empty);
                 return Task.CompletedTask;
-            });
-
-            WriteBitCommand = ReactiveCommand.CreateFromTask<bool, Task>(async bitValue =>
+            }, canWrite);
+            WriteBitCommand = ReactiveCommand.CreateFromTask<bool, Task>(async value =>
             {
-                try
-                {
-                    _vibrationService?.Vibrate();
-
-                    if (SelectedMonitorItem == null)
-                    {
-                        MessageBus.Current.SendMessage(
-                            new SnackBarMessage($"请先选择要写入的监控项", 3)
-                        );
-                        return Task.CompletedTask;
-                    }
-
-                    if (SelectedMonitorItem.VarType != VarType.Bit)
-                    {
-                        MessageBus.Current.SendMessage(
-                            new SnackBarMessage($"只能向Bit类型的监控项写入布尔值", 3)
-                        );
-                        return Task.CompletedTask;
-                    }
-
-                    if (
-                        s7Service?.Client == null
-                        || !s7Service.Client.IsConnected
-                    )
-                    {
-                        MessageBus.Current.SendMessage(
-                            new SnackBarMessage($"PLC未连接，无法写入", 3)
-                        );
-                        return Task.CompletedTask;
-                    }
-
-                    // 直接写入Bit值
-                    await s7Service.Client.WriteBitAsync(
-                        SelectedMonitorItem.DataType,
-                        SelectedMonitorItem.DB,
-                        SelectedMonitorItem.StartByteAdr,
-                        SelectedMonitorItem.BitAdr,
-                        bitValue
-                    );
-
-                    MessageBus.Current.SendMessage(
-                        new SnackBarMessage($"成功写入Bit值: {bitValue}", 1)
-                    );
-                }
-                catch (Exception ex)
-                {
-                    MessageBus.Current.SendMessage(
-                        new SnackBarMessage($"PLC Bit写入出错：{ex.Message}", 3)
-                    );
-                }
+                await WriteSelectedAsync(value.ToString());
                 return Task.CompletedTask;
-            });
+            }, canWriteBit);
             #endregion
+        }
+
+        private async Task WriteSelectedAsync(string value)
+        {
+            var point = SelectedMonitorItem;
+            var config = SelectedConfig;
+            if (!Connected || config == null || point == null || point.ConfigurationError != null ||
+                !MonitorItems.Contains(point)) return;
+            _vibrationService?.Vibrate();
+            try
+            {
+                await s7Service.WriteAsync(config.Id, point, value);
+                MessageBus.Current.SendMessage(new SnackBarMessage($"已写入 {config.Name} / {point.FullAddress}：{value}", 1));
+            }
+            catch (Exception ex)
+            {
+                MessageBus.Current.SendMessage(new SnackBarMessage($"PLC 写入失败：{ex.Message}", 3));
+            }
         }
 
         private async Task Initialize()
@@ -352,89 +268,68 @@ namespace DebuggingTool.ViewModels
             try
             {
                 Configs = await DB.Client.Table<PLCConfig>().ToListAsync();
-
-                SelectedConfig = Configs.Count > 0 ? Configs[0] : null;
-
-                EditingMonitorItem = new MonitorItem
-                {
-                    Id = default,
-                    DataType = DataType.DataBlock,
-                    DB = SelectedConfig?.DBNumber ?? 1,
-                    PLCConfigId = SelectedConfig?.Id ?? default,
-                    Count = 1,
-                };
-
-                if (!initialized)
-                {
-                    s7Service = new S7Service1();
-                    s7Service.LogReceived -= OnLogRecived;
-                    s7Service.LogReceived += OnLogRecived;
-                    s7Service.ConnectionStatusChanged -= OnConnectionStatusChanged;
-                    s7Service.ConnectionStatusChanged += OnConnectionStatusChanged;
-                    initialized = true;
-                }
-
+                SelectedConfig = Configs.FirstOrDefault();
             }
             catch (Exception ex)
             {
-                SingleActionDialog dialog = new()
-                {
-                    Message = $"初始化PLC监控界面出错：{ex.Message}",
-                    ButtonText = "关闭",
-                };
+                MessageBus.Current.SendMessage(new SnackBarMessage($"加载 PLC 配置失败：{ex.Message}", 3));
             }
         }
 
         private async Task LoadMonitorItems()
         {
+            long version = ++loadVersion;
+            var config = SelectedConfig;
+            Connected = false;
+            PointsReady = false;
+            Monitoring = false;
+            SelectedMonitorItem = null;
+            MonitorItems = [];
+            if (config == null) return;
             try
             {
-                if (SelectedConfig == null)
+                var items = await DB.Client.Table<MonitorItem>().Where(i => i.PLCConfigId == config.Id).ToListAsync();
+                if (version != loadVersion) return;
+                foreach (var item in items)
                 {
-                    MonitorItems = new List<MonitorItem>();
-                    return;
+                    try
+                    {
+                        S7PlcExtension.GetPointLength(item);
+                    }
+                    catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+                    {
+                        item.ConfigurationError = ex.Message;
+                        item.Value = $"配置无效：{ex.Message}";
+                    }
                 }
-
-                MonitorItems = await DB
-                    .Client.Table<MonitorItem>()
-                    .Where(i => i.PLCConfigId == SelectedConfig.Id)
-                    .ToListAsync();
+                MonitorItems = items;
+                PointsReady = true;
             }
             catch (Exception ex)
             {
-                MessageBus.Current.SendMessage(
-                    new SnackBarMessage($"加载监控项配置出错：{ex.Message}", 3)
-                );
+                if (version == loadVersion)
+                    MessageBus.Current.SendMessage(new SnackBarMessage($"加载点表失败：{ex.Message}", 3));
             }
         }
 
         private void NormalizeEditingMonitorItem()
         {
-            if (EditingMonitorItem == null)
-            {
-                return;
-            }
-
-            EditingMonitorItem.DataType = DataType.DataBlock;
-
-            if (EditingMonitorItem.DB == 0)
-            {
-                EditingMonitorItem.DB = SelectedConfig?.DBNumber ?? 1;
-            }
+            if (EditingMonitorItem.DataType == DataType.DataBlock && EditingMonitorItem.DB == 0)
+                EditingMonitorItem.DB = SelectedConfig.DBNumber;
+            EditingMonitorItem.Count = S7PlcExtension.GetPointLength(EditingMonitorItem);
         }
 
         private void OnLogRecived(string msg)
         {
-            if (!SendLog)
-                return;
-            MessageBus.Current.SendMessage(new SnackBarMessage($"PLC服务：{msg}", 1));
+            if (SendLog)
+                MessageBus.Current.SendMessage(new SnackBarMessage(msg, 1));
         }
 
-        private void OnConnectionStatusChanged(bool status)
+        private void UpdateConnectionState()
         {
-            if (!SendLog)
-                return;
-            MessageBus.Current.SendMessage(new SnackBarMessage($"PLC连接：{status}", 1));
+            Connected = Monitoring && PointsReady && SelectedConfig != null && s7Service.IsConnectedTo(SelectedConfig.Id);
+            if (SendLog)
+                MessageBus.Current.SendMessage(new SnackBarMessage(Connected ? "PLC 已连接" : "PLC 已断开", 1));
         }
     }
 }

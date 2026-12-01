@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace DebuggingTool.PLC;
@@ -22,163 +23,119 @@ public static class S7PlcExtension
     #region 批量读取核心方法
     public static Task BatchRead(this Plc plc, List<PointBase> points)
     {
-        return BatchReadInternal(
-            plc,
-            points,
-            p => p.MemoryArea,
-            p => p.DB,
-            p => p.DB,
-            p => p.StartAddress,
-            p => p.Length,
-            p => p.BitAddress,
-            p => p.DataType,
-            p => p is Point<string> stringPoint ? stringPoint.Encoding : StringEncoding.ASCII,
-            (p, v) => p.SetValue(v)
-        );
+        var targets = points.Select(point => new ReadTarget(point.MemoryArea,
+            point.MemoryArea == DataType.DataBlock ? point.DB : 0, point.StartAddress,
+            point.Length, point.BitAddress, point.DataType,
+            point is Point<string> stringPoint ? stringPoint.Encoding : StringEncoding.ASCII,
+            point.SetValue));
+        return BuildPlan(targets, plc.MaxPDUSize).ReadAsync(plc, default);
     }
 
-    public static Task BatchRead(this Plc plc, List<MonitorItem> points)
+    public static Task BatchRead(this Plc plc, List<MonitorItem> points) =>
+        CreateReadPlan(points, plc.MaxPDUSize).ReadAsync(plc, default);
+
+    internal static int GetPointLength(MonitorItem point)
     {
-        return BatchReadInternal(
-            plc,
-            points,
-            p => p.DataType,
-            p => p.DB,
-            p => p.DB,
-            p => p.StartByteAdr,
-            p => p.Count,
-            p => p.BitAdr,
-            p => GetTypeFromVarType(p.VarType),
-            _ => StringEncoding.ASCII,
-            (p, v) => p.Value = v
-        );
+        var type = GetTypeFromVarType(point.VarType);
+        int length = type == typeof(string) ? point.Count : GetMinBytesRequired(type);
+        if (type == typeof(string) && length is < 2 or > 256)
+            throw new ArgumentException("STRING 总长度须为 2–256 字节（含两个头字节）");
+        if (point.StartByteAdr < 0 || (long)point.StartByteAdr + length > 0x200000)
+            throw new ArgumentException("点位地址超出范围");
+        if (point.DataType == DataType.DataBlock && point.DB is < 1 or > ushort.MaxValue)
+            throw new ArgumentException("DB 编号须为 1–65535");
+        if (type == typeof(bool))
+            ValidateBitAddress(point.BitAdr);
+        return length;
     }
 
-    private static async Task BatchReadInternal<T>(
-        Plc plc,
-        IEnumerable<T> points,
-        Func<T, DataType> getMemoryArea,
-        Func<T, int> getConfiguredDb,
-        Func<T, int> getFallbackDb,
-        Func<T, int> getStartAddress,
-        Func<T, int> getByteLength,
-        Func<T, int> getBitAddress,
-        Func<T, Type> getDataType,
-        Func<T, StringEncoding> getEncoding,
-        Action<T, object> setValue
-    )
+    internal sealed record ReadTarget(DataType Area, int Db, int Start, int Length,
+        int Bit, Type Type, StringEncoding Encoding, Action<object> SetValue, Action<string>? SetReadError = null);
+
+    internal sealed record ReadBlock(DataType Area, int Db, int Start, int Length, ReadTarget[] Targets);
+
+    internal sealed record ReadPlan(List<ReadBlock> Blocks)
     {
-        if (points == null)
-            return;
-
-        var pointList = points.ToList();
-        if (pointList.Count == 0)
-            return;
-
-        try
+        internal async Task ReadAsync(Plc plc, CancellationToken token)
         {
-            if (!plc.IsConnected)
-                return;
-
-            var readTargets = pointList
-                .Select(point =>
-                {
-                    var memoryArea = getMemoryArea(point);
-                    var db = ResolveDb(memoryArea, getConfiguredDb(point), getFallbackDb(point));
-                    var startAddress = getStartAddress(point);
-                    var byteLength = getByteLength(point);
-
-                    if (byteLength <= 0)
-                    {
-                        throw new ArgumentOutOfRangeException(
-                            nameof(byteLength),
-                            $"点位 {startAddress} 的读取长度必须大于 0"
-                        );
-                    }
-
-                    return new ReadTarget<T>(
-                        Point: point,
-                        MemoryArea: memoryArea,
-                        Db: db,
-                        StartAddress: startAddress,
-                        ByteLength: byteLength,
-                        BitAddress: getBitAddress(point),
-                        TargetType: getDataType(point),
-                        Encoding: getEncoding(point)
-                    );
-                })
-                .ToList();
-
-            foreach (var group in readTargets.GroupBy(x => new ReadGroupKey(x.MemoryArea, x.Db)))
+            foreach (var block in Blocks)
             {
-                int minAddress = group.Min(x => x.StartAddress);
-                int maxAddress = group.Max(x => x.StartAddress + x.ByteLength);
-                int totalBytes = maxAddress - minAddress;
-
-                if (totalBytes <= 0)
-                    continue;
-
-                byte[] dbData = await plc.ReadBytesAsync(
-                        group.Key.MemoryArea,
-                        group.Key.Db,
-                        minAddress,
-                        totalBytes
-                    )
+                var bytes = await plc.ReadBytesAsync(block.Area, block.Db, block.Start, block.Length, token)
                     .ConfigureAwait(false);
-
-                if (dbData == null || dbData.Length < totalBytes)
+                token.ThrowIfCancellationRequested();
+                foreach (var target in block.Targets)
                 {
-                    throw new Exception(
-                        $"读取 {group.Key.MemoryArea}#{group.Key.Db} 失败，预期 {totalBytes} 字节，实际 {dbData?.Length ?? 0} 字节"
-                    );
-                }
-
-                foreach (var target in group)
-                {
-                    int offset = target.StartAddress - minAddress;
-                    object value =
-                        target.TargetType == typeof(string)
-                            ? ExtractStringValue(dbData, offset, target.ByteLength, target.Encoding)
-                            : ExtractValueFromBytes(
-                                dbData,
-                                offset,
-                                target.ByteLength,
-                                target.BitAddress,
-                                target.TargetType
-                            );
-
-                    setValue(target.Point, value);
+                    int offset = target.Start - block.Start;
+                    object value;
+                    try
+                    {
+                        value = target.Type == typeof(string)
+                            ? ExtractStringValue(bytes, offset, target.Length, target.Encoding)
+                            : ExtractValueFromBytes(bytes, offset, target.Length, target.Bit, target.Type);
+                    }
+                    catch (FormatException ex) when (target.SetReadError != null)
+                    {
+                        target.SetReadError(ex.Message);
+                        continue;
+                    }
+                    target.SetValue(value);
                 }
             }
         }
-        catch (Exception ex)
-        {
-            throw new Exception($"批量读取时出错: {ex.Message}", ex);
-        }
     }
 
-    private static int ResolveDb(DataType memoryArea, int configuredDb, int fallbackDb)
+    internal static ReadPlan CreateReadPlan(IEnumerable<MonitorItem> points, int pduSize)
     {
-        if (memoryArea == DataType.DataBlock)
+        var targets = new List<ReadTarget>();
+        foreach (var point in points)
         {
-            return configuredDb != 0 ? configuredDb : fallbackDb;
+            try
+            {
+                targets.Add(new ReadTarget(point.DataType, point.DataType == DataType.DataBlock ? point.DB : 0,
+                    point.StartByteAdr, GetPointLength(point), point.BitAdr, GetTypeFromVarType(point.VarType),
+                    StringEncoding.ASCII, value => point.Value = value, error => point.Value = $"读取失败：{error}"));
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+            {
+                point.Value = $"配置无效：{ex.Message}";
+            }
         }
-
-        return 0;
+        return BuildPlan(targets, pduSize);
     }
 
-    private readonly record struct ReadGroupKey(DataType MemoryArea, int Db);
-
-    private sealed record ReadTarget<T>(
-        T Point,
-        DataType MemoryArea,
-        int Db,
-        int StartAddress,
-        int ByteLength,
-        int BitAddress,
-        Type TargetType,
-        StringEncoding Encoding
-    );
+    private static ReadPlan BuildPlan(IEnumerable<ReadTarget> targets, int pduSize)
+    {
+        const int maxGap = 16;
+        var blocks = new List<ReadBlock>();
+        foreach (var group in targets.GroupBy(target => (target.Area, target.Db)))
+        {
+            var pending = new List<ReadTarget>();
+            int start = 0, end = 0;
+            void Flush()
+            {
+                if (pending.Count == 0) return;
+                blocks.Add(new ReadBlock(group.Key.Area, group.Key.Db, start, end - start, pending.ToArray()));
+                pending.Clear();
+            }
+            foreach (var target in group.OrderBy(target => target.Start))
+            {
+                if (target.Length <= 0 || target.Start < 0)
+                    throw new ArgumentException("点位地址或长度无效");
+                int targetEnd = checked(target.Start + target.Length);
+                if (pending.Count > 0 && (target.Start - end > maxGap || targetEnd - start > pduSize - 18))
+                    Flush();
+                if (pending.Count == 0)
+                {
+                    start = target.Start;
+                    end = targetEnd;
+                }
+                end = Math.Max(end, targetEnd);
+                pending.Add(target);
+            }
+            Flush();
+        }
+        return new ReadPlan(blocks);
+    }
 
     #endregion
 
@@ -196,54 +153,31 @@ public static class S7PlcExtension
             VarType.DInt => typeof(int),
             VarType.Real => typeof(float),
             VarType.LReal => typeof(double),
-            VarType.String => typeof(string),
+            VarType.String or VarType.S7String => typeof(string),
             VarType.Timer => typeof(ushort),
             VarType.Counter => typeof(ushort),
             _ => throw new NotSupportedException($"不支持的VarType: {varType}"),
         };
     }
 
-    private static object ExtractStringValue(
-        byte[] bytes,
-        int offset,
-        int length,
-        StringEncoding encoding
-    )
+    private static string ExtractStringValue(byte[] bytes, int offset, int length, StringEncoding encoding)
     {
-        if (length < 2)
-            throw new ArgumentException("字符串读取长度必须至少包含 2 个字节");
-
-        byte[] stringBytes = new byte[length];
-        Array.Copy(bytes, offset, stringBytes, 0, length);
-
-        byte[] valueBytes = new byte[length - 2];
-        Array.Copy(stringBytes, 2, valueBytes, 0, length - 2);
-
-        return encoding switch
+        if (length < 2 || bytes[offset + 1] > bytes[offset] || bytes[offset + 1] > length - 2)
+            throw new FormatException("STRING 头部长度与点位配置不符");
+        var decoder = encoding switch
         {
-            StringEncoding.ASCII => Encoding.ASCII.GetString(valueBytes).TrimEnd('\0'),
-            StringEncoding.UTF8 => Encoding.UTF8.GetString(valueBytes).TrimEnd('\0'),
-            StringEncoding.Unicode => ConvertUnicodeString(valueBytes),
-            _ => Encoding.ASCII.GetString(valueBytes).TrimEnd('\0'),
+            StringEncoding.UTF8 => Encoding.UTF8,
+            StringEncoding.Unicode => Encoding.BigEndianUnicode,
+            _ => Encoding.ASCII
         };
+        return decoder.GetString(bytes, offset + 2, bytes[offset + 1]);
     }
 
-    private static string ConvertUnicodeString(byte[] bytes)
+    private static byte[] EncodeString(string value, int totalLength)
     {
-        var buffer = bytes.ToArray();
-
-        if (BitConverter.IsLittleEndian)
-        {
-            for (int i = 0; i < buffer.Length; i += 2)
-            {
-                if (i + 1 < buffer.Length)
-                {
-                    (buffer[i], buffer[i + 1]) = (buffer[i + 1], buffer[i]);
-                }
-            }
-        }
-
-        return Encoding.Unicode.GetString(buffer).TrimEnd('\0');
+        if (totalLength is < 2 or > 256)
+            throw new ArgumentOutOfRangeException(nameof(totalLength), "STRING 总长度须为 2–256 字节");
+        return S7String.ToByteArray(value, totalLength - 2);
     }
 
     #endregion
@@ -377,28 +311,11 @@ public static class S7PlcExtension
         if (!plc.IsConnected)
             throw new Exception("PLC未连接，无法读取");
 
-        var dataBytes = await plc.ReadBytesAsync(
-                DataType.DataBlock,
-                dbNum,
-                startAddress,
-                maxStringLength
-            )
+        if (maxStringLength is < 0 or > 254)
+            throw new ArgumentOutOfRangeException(nameof(maxStringLength));
+        var bytes = await plc.ReadBytesAsync(DataType.DataBlock, dbNum, startAddress, maxStringLength + 2)
             .ConfigureAwait(false);
-        int currentLength = dataBytes[1];
-
-        if (currentLength > maxStringLength)
-            throw new Exception($"实际长度 {currentLength} 超过最大长度 {maxStringLength}");
-
-        byte[] stringBytes = new byte[currentLength];
-        Array.Copy(dataBytes, 2, stringBytes, 0, currentLength);
-
-        return encoding switch
-        {
-            StringEncoding.ASCII => Encoding.ASCII.GetString(stringBytes).TrimEnd('\0'),
-            StringEncoding.UTF8 => Encoding.UTF8.GetString(stringBytes).TrimEnd('\0'),
-            StringEncoding.Unicode => ConvertUnicodeString(stringBytes),
-            _ => Encoding.ASCII.GetString(stringBytes).TrimEnd('\0'),
-        };
+        return ExtractStringValue(bytes, 0, bytes.Length, encoding);
     }
 
     public static async Task<T> ReadByType<T>(
@@ -439,54 +356,17 @@ public static class S7PlcExtension
     /// <summary>
     /// 根据MonitorItem配置向PLC写入字符串值
     /// </summary>
-    public static async Task WriteValue(this Plc plc, MonitorItem monitorItem, string writeValue)
+    public static Task WriteValue(this Plc plc, MonitorItem monitorItem, string writeValue,
+        CancellationToken token = default)
     {
-        if (!plc.IsConnected)
-            throw new Exception("PLC未连接，无法写入");
-
-        if (string.IsNullOrEmpty(writeValue))
-            throw new ArgumentException("写入值不能为空");
-
-        if (monitorItem.VarType == VarType.String)
-        {
-            var byteArr = Encoding.ASCII.GetBytes(writeValue);
-            var len = writeValue.Length;
-            var maxLen = monitorItem.Count;
-            var db = ResolveDb(monitorItem.DataType, monitorItem.DB, monitorItem.DB);
-
-            if (len > maxLen)
-                throw new ArgumentException($"字符串长度 {len} 超过最大长度 {maxLen}");
-
-            var bytes = new byte[maxLen];
-            bytes[0] = (byte)len;
-            bytes[1] = (byte)(maxLen - 2);
-
-            if (len > 0)
-            {
-                Buffer.BlockCopy(src: byteArr, srcOffset: 0, dst: bytes, dstOffset: 2, count: len);
-            }
-
-            await plc.WriteBytesAsync(monitorItem.DataType, db, monitorItem.StartByteAdr, bytes)
-                .ConfigureAwait(false);
-        }
-        else
-        {
-            object convertedValue = ConvertWriteValue(monitorItem.VarType, writeValue);
-            var db = ResolveDb(monitorItem.DataType, monitorItem.DB, monitorItem.DB);
-
-            var dataItem = new DataItem
-            {
-                DataType = monitorItem.DataType,
-                DB = db,
-                StartByteAdr = monitorItem.StartByteAdr,
-                VarType = monitorItem.VarType,
-                BitAdr = monitorItem.BitAdr,
-                Count = monitorItem.Count,
-                Value = convertedValue,
-            };
-
-            await plc.WriteAsync(new DataItem[1] { dataItem }).ConfigureAwait(false);
-        }
+        int length = GetPointLength(monitorItem);
+        int db = monitorItem.DataType == DataType.DataBlock ? monitorItem.DB : 0;
+        if (monitorItem.VarType is VarType.String or VarType.S7String)
+            return plc.WriteBytesAsync(monitorItem.DataType, db, monitorItem.StartByteAdr,
+                EncodeString(writeValue, length), token);
+        var value = ConvertWriteValue(monitorItem.VarType, writeValue);
+        return plc.WriteAsync(monitorItem.DataType, db, monitorItem.StartByteAdr, value,
+            monitorItem.VarType == VarType.Bit ? monitorItem.BitAdr : -1, token);
     }
 
     /// <summary>
@@ -530,33 +410,7 @@ public static class S7PlcExtension
 
         if (varType == VarType.String)
         {
-            string writeValue = t as string;
-            var byteArr = Encoding.ASCII.GetBytes(writeValue);
-            var len = writeValue.Length;
-            var maxLen = length;
-
-            if (len > maxLen)
-                throw new ArgumentException($"字符串长度 {len} 超过最大长度 {maxLen}");
-
-            // 创建完整缓冲区 (长度 = maxLen)，自动初始化为全0
-            var bytes = new byte[maxLen];
-
-            bytes[0] = (byte)len; // 设置实际长度
-            bytes[1] = (byte)(maxLen - 2); // 设置最大长度
-
-            // 仅当有有效数据时才复制（避免空字符串时的异常）
-            if (len > 0)
-            {
-                Buffer.BlockCopy(
-                    src: byteArr,
-                    srcOffset: 0,
-                    dst: bytes,
-                    dstOffset: 2, // 目标数组从索引2开始
-                    count: len // 只复制有效长度的字节
-                );
-            }
-
-            // 注意：剩余空间已自动填充为0x00
+            var bytes = EncodeString((string)(object)t, length);
             await plc.WriteBytesAsync(DataType.DataBlock, db, startAddress, bytes)
                 .ConfigureAwait(false);
         }

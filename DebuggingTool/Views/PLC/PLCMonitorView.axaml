@@ -55,6 +55,7 @@
                     Margin="0,-10,0,0"
                     HorizontalAlignment="Right"
                     Classes="Switch"
+                    IsEnabled="{Binding PointsReady}"
                     IsChecked="{Binding Monitoring}"
                     ToolTip.Tip="Switch" />
             </Panel>
@@ -97,7 +98,8 @@
                     <TextBox
                         Width="60"
                         HorizontalAlignment="Right"
-                        PlaceholderText="Count"
+                        PlaceholderText="字节数"
+                        ToolTip.Tip="标量按类型自动计算；STRING 填含头部的总字节数"
                         Text="{Binding EditingMonitorItem.Count}" />
                 </Panel>
                 <Panel Margin="0,20,0,0" HorizontalAlignment="Stretch">

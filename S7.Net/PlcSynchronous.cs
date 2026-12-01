@@ -395,9 +395,9 @@ namespace S7.Net
             package.Write(Word.ToByteArray((ushort)varCount));
             package.Write(Word.ToByteArray((ushort)(db)));
             package.WriteByte((byte)dataType);
-            var overflow = (int)(startByteAdr * 8 / 0xffffU); // handles words with address bigger than 8191
-            package.WriteByte((byte)overflow);
-            package.Write(Word.ToByteArray((ushort)(startByteAdr * 8)));
+            int address = startByteAdr * 8;
+            package.WriteByte((byte)(address >> 16));
+            package.Write(Word.ToByteArray((ushort)address));
             package.Write(new byte[] { 0, 4 });
             package.Write(Word.ToByteArray((ushort)(varCount * 8)));
 
@@ -428,9 +428,9 @@ namespace S7.Net
             package.Write(Word.ToByteArray((ushort)varCount));
             package.Write(Word.ToByteArray((ushort)(db)));
             package.WriteByte((byte)dataType);
-            var overflow = (int)(startByteAdr * 8 / 0xffffU); // handles words with address bigger than 8191
-            package.WriteByte((byte)overflow);
-            package.Write(Word.ToByteArray((ushort)(startByteAdr * 8 + bitAdr)));
+            int address = startByteAdr * 8 + bitAdr;
+            package.WriteByte((byte)(address >> 16));
+            package.Write(Word.ToByteArray((ushort)address));
             package.Write(new byte[] { 0, 0x03 }); //ending 0x03 is used for writing a sinlge bit
             package.Write(Word.ToByteArray((ushort)(varCount)));
 

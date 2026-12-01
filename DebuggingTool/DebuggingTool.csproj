@@ -67,6 +67,7 @@
 
   <ItemGroup>
     <Folder Include="Assets\Lang\" />
+    <Folder Include="Test\" />
   </ItemGroup>
 
 </Project>

@@ -59,6 +59,9 @@ public partial class MonitorItem : ReactiveObject
     public partial object Value { get; set; }
 
     [Ignore]
+    public string? ConfigurationError { get; set; }
+
+    [Ignore]
     public string FullAddress => FormatAddress();
 
     private string FormatAddress()

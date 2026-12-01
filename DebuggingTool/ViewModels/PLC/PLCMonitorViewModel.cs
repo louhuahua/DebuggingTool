@@ -374,7 +374,6 @@ namespace DebuggingTool.ViewModels
                     initialized = true;
                 }
 
-                //await S7ServiceTest.TestCommunication();
             }
             catch (Exception ex)
             {
